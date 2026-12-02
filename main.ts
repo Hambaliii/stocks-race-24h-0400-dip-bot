@@ -12,6 +12,18 @@ const TP2_BPS = 220;
 const STOP_BPS = 300;
 const REARM_BPS = 10;
 const MAX_SLIP = 500;
+const MIN_NOTIONAL = 1_000_000n; // $1 in quote units (micro-USDC)
+
+// Defensive guards (S2 revision; all no-ops on the dev window):
+//  1. Position reconciliation: tracked lots are trimmed to the harness-held
+//     qty (oldest tier first) if they ever exceed it; a shortfall is left
+//     untracked and never sold.
+//  2. Rejected-buy accounting: a rejected buy clears pendingBuy and the
+//     tier re-arms ONLY via the normal price-recovery rule; a buy with no
+//     fill reported in the next batch is treated as stale and cleared.
+//  3. Held-qty-zero sell safety: no sell for a symbol whose held qty is 0.
+//  4. Min-notional guard: a partial TP sell worth < $1 at the latest close
+//     is skipped unless it empties the lot entirely.
 
 type Lot = { qty: bigint; entry: bigint; tp1: boolean; tp2: boolean };
 
@@ -52,6 +64,23 @@ function valueQuoteUnits(qty: bigint, price: bigint): bigint {
   return (qty * price * 1_000_000n) / 10n ** 15n;
 }
 
+function reconcileLots(sym: Sym, held: bigint): void {
+  let total = 0n;
+  for (const lot of lots[sym].values()) total += lot.qty;
+  if (total <= held) return; // Shortfall: leave the difference untracked.
+  let excess = total - held;
+  for (let tier = 0; tier < 4 && excess > 0n; tier++) {
+    const lot = lots[sym].get(tier);
+    if (!lot) continue;
+    const cut = lot.qty < excess ? lot.qty : excess;
+    lot.qty -= cut;
+    excess -= cut;
+    if (lot.qty <= 0n) lots[sym].delete(tier);
+    // Do NOT re-arm here: re-arming happens only via the price-recovery
+    // rule in step 7 below.
+  }
+}
+
 function parseClientId(clientId: string): { kind: string; sym: Sym; tier: number } | null {
   const parts = clientId.split('-');
   if (parts.length < 3) return null;
@@ -66,10 +95,20 @@ function parseClientId(clientId: string): { kind: string; sym: Sym; tier: number
 await runBars({
   onBatch(state, batch) {
     // 1. Fold fills FIRST.
+    const pendingAtStart: Record<Sym, number | null> = { ...pendingBuy };
+    const buyFillSeen: Record<Sym, boolean> = {
+      NVDAX: false,
+      QQQX: false,
+      SPYX: false,
+      TSLAX: false,
+    };
     for (const fill of batch.fills ?? []) {
       const parsed = parseClientId(fill.client_id);
       if (!parsed) continue;
       const { kind, sym, tier } = parsed;
+      if (kind === 'b' && (fill.status === 'filled' || fill.status === 'rejected')) {
+        buyFillSeen[sym] = true;
+      }
       if (fill.status === 'filled') {
         if (kind === 'b') {
           cashB[sym] -= BigInt(fill.notional_quote_units);
@@ -94,9 +133,23 @@ await runBars({
           }
         }
       } else if (fill.status === 'rejected') {
-        // A rejected buy leaves pendingBuy set; clear it so the tier can retry.
+        // A rejected buy clears pendingBuy; the tier stays disarmed and
+        // re-arms ONLY via the normal price-recovery rule (step 7).
         if (kind === 'b') pendingBuy[sym] = null;
       }
+    }
+    // Stale pending buy: a buy sent in a previous batch whose fill was
+    // not reported in this batch must not wedge the symbol forever.
+    // The harness always reports fills on the next batch, so a missing
+    // report after one batch means the order is gone; clear it (without
+    // re-arming the tier — step 7 handles re-arming on price recovery).
+    for (const sym of SYMBOLS) {
+      if (pendingAtStart[sym] !== null && !buyFillSeen[sym]) pendingBuy[sym] = null;
+    }
+
+    // 1b. Reconcile tracked lots against the harness-held qty.
+    for (const sym of SYMBOLS) {
+      reconcileLots(sym, state.positions.get(sym)?.qty ?? 0n);
     }
 
     // 2. Record bars; no orders during warm-up.
@@ -109,6 +162,13 @@ await runBars({
 
     const exits: Array<Record<string, unknown>> = [];
     const entries: Array<Record<string, unknown>> = [];
+    // Total qty sold per symbol in this reply, capped at the held qty.
+    const soldThisBatch: Record<Sym, bigint> = {
+      NVDAX: 0n,
+      QQQX: 0n,
+      SPYX: 0n,
+      TSLAX: 0n,
+    };
 
     for (const sym of SYMBOLS) {
       // 3. Need at least H+1 closes before acting on this symbol.
@@ -121,43 +181,62 @@ await runBars({
         if (closes[sym][i] > hi) hi = closes[sym][i];
       }
 
+      // Held qty from the harness; 0 means no sell for this symbol.
+      const heldQty = state.positions.get(sym)?.qty ?? 0n;
+
       // 5. Exits FIRST, tiers 0..3.
       for (let tier = 0; tier < 4; tier++) {
         const lot = lots[sym].get(tier);
         if (!lot) continue;
+        if (heldQty <= 0n) continue;
         const stopPrice = (lot.entry * (10000n - BigInt(STOP_BPS))) / 10000n;
         const tp1Price = (lot.entry * (10000n + BigInt(TP1_BPS))) / 10000n;
         const tp2Price = (lot.entry * (10000n + BigInt(TP2_BPS))) / 10000n;
+        // Cap this sell at the lot qty and at the remaining held qty.
+        const capSell = (wanted: bigint): bigint => {
+          let q = wanted > lot.qty ? lot.qty : wanted;
+          const remainingHeld = heldQty - soldThisBatch[sym];
+          if (q > remainingHeld) q = remainingHeld;
+          return q < 0n ? 0n : q;
+        };
         if (close <= stopPrice) {
-          exits.push({
-            side: 'sell',
-            symbol: sym,
-            qty: lot.qty,
-            max_slippage_bps: MAX_SLIP,
-            client_id: `x-${sym}-${tier}-s`,
-          });
-        } else if (!lot.tp1 && close >= tp1Price) {
-          const q = lot.qty / 3n;
+          const q = capSell(lot.qty);
           if (q > 0n) {
             exits.push({
               side: 'sell',
               symbol: sym,
-              qty: q > lot.qty ? lot.qty : q,
+              qty: q,
+              max_slippage_bps: MAX_SLIP,
+              client_id: `x-${sym}-${tier}-s`,
+            });
+            soldThisBatch[sym] += q;
+          }
+        } else if (!lot.tp1 && close >= tp1Price) {
+          const q = capSell(lot.qty / 3n);
+          // Min-notional guard: skip a partial TP sell worth < $1 unless
+          // it empties the lot entirely.
+          if (q > 0n && (q >= lot.qty || valueQuoteUnits(q, close) >= MIN_NOTIONAL)) {
+            exits.push({
+              side: 'sell',
+              symbol: sym,
+              qty: q,
               max_slippage_bps: MAX_SLIP,
               client_id: `x-${sym}-${tier}-1`,
             });
+            soldThisBatch[sym] += q;
             lot.tp1 = true;
           }
         } else if (lot.tp1 && !lot.tp2 && close >= tp2Price) {
-          const q = lot.qty / 2n;
-          if (q > 0n) {
+          const q = capSell(lot.qty / 2n);
+          if (q > 0n && (q >= lot.qty || valueQuoteUnits(q, close) >= MIN_NOTIONAL)) {
             exits.push({
               side: 'sell',
               symbol: sym,
-              qty: q > lot.qty ? lot.qty : q,
+              qty: q,
               max_slippage_bps: MAX_SLIP,
               client_id: `x-${sym}-${tier}-2`,
             });
+            soldThisBatch[sym] += q;
             lot.tp2 = true;
           }
         }
